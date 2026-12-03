@@ -169,6 +169,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         BackgroundPollingEngine.ensureChannels(appContext)
         BackgroundPollingEngine.ensureNoticesPolling(appContext)
 
+        val immediateUnseen = NoticeManager.getUnseenStartupNotice(appContext)
+        if (immediateUnseen != null) {
+            _uiState.update { it.copy(startupNoticePopup = immediateUnseen) }
+        }
+
+        viewModelScope.launch {
+            try {
+                BackgroundPollingEngine.fetchAndProcessNotices(appContext)
+            } catch (_: Exception) {}
+        }
+
         viewModelScope.launch {
             OtpManager.liveStatus.collect { live ->
                 if (live != null && live.eventSeq > lastObservedOtpSeq) {

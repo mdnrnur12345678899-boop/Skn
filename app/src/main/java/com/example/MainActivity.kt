@@ -121,6 +121,12 @@ class MainActivity : ComponentActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (!IntegrityGuard.isIntact(this)) {
+            finishAffinity()
+            finishAndRemoveTask()
+            IntegrityGuard.verifyOrCrash(this)
+            return
+        }
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         requestPostNotificationsIfNeeded()

@@ -11,9 +11,12 @@ import android.os.Looper
 import androidx.core.app.NotificationCompat
 import com.example.CopyOtpReceiver
 import com.example.MainActivity
+import com.example.data.NoticeItem
+import com.example.data.NoticeManager
 import com.example.data.OtpManager
 import com.example.data.OtpPollStep
 import com.example.data.RcApiClient
+import com.example.data.Z
 import com.example.data.copyToClipboard
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +31,7 @@ import java.util.concurrent.atomic.AtomicLong
 object BackgroundPollingEngine {
 
     private const val OTP_CHANNEL_ID = "otp_channel"
+    private const val NOTICES_CHANNEL_ID = "notices_channel"
     const val EXTRA_OPEN_NOTICES = "extra_open_notices"
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -40,9 +44,14 @@ object BackgroundPollingEngine {
     private var activeOtpConn: HttpURLConnection? = null
     private val processedOtpIds = HashSet<String>()
 
+    @Volatile
+    private var noticesPollingJob: Job? = null
+
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+
+            // OTP Channel
             val otpChannel = NotificationChannel(
                 OTP_CHANNEL_ID,
                 "OTP Notifications",
@@ -50,17 +59,101 @@ object BackgroundPollingEngine {
             ).apply {
                 description = "Auto-received Facebook OTP alerts"
                 enableVibration(true)
+                setShowBadge(true)
             }
             manager.createNotificationChannel(otpChannel)
+
+            // Bot Notices Channel
+            val noticeChannel = NotificationChannel(
+                NOTICES_CHANNEL_ID,
+                "Bot Notices",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Live updates and announcements from Bot"
+                enableVibration(true)
+                setShowBadge(true)
+            }
+            manager.createNotificationChannel(noticeChannel)
         }
     }
 
     fun ensureNoticesPolling(context: Context) {
-        // Background notice polling helper
+        val appCtx = context.applicationContext
+        ensureChannels(appCtx)
+        if (noticesPollingJob?.isActive == true) return
+
+        noticesPollingJob = engineScope.launch {
+            // Immediate fetch on launch
+            try {
+                fetchAndProcessNotices(appCtx)
+            } catch (_: Exception) {}
+
+            while (isActive) {
+                delay(3000L) // Poll every 3 seconds as requested
+                try {
+                    fetchAndProcessNotices(appCtx)
+                } catch (_: Exception) {}
+            }
+        }
     }
 
-    fun fetchAndProcessNotices(context: Context) {
-        // Notice fetching helper
+    suspend fun fetchAndProcessNotices(context: Context) {
+        val appCtx = context.applicationContext
+        val sp = appCtx.getSharedPreferences("RC_SETTINGS", Context.MODE_PRIVATE)
+        val apiKey = (sp.getString("KEY_RC_API_KEY", "") ?: "").trim().ifEmpty { Z.DEFAULT_RC_API_KEY }
+        if (apiKey.isEmpty()) return
+
+        val lastId = NoticeManager.getLastId(appCtx)
+        val res = RcApiClient.fetchNotices(
+            baseUrl = Z.RC_BASE_URL,
+            apiKey = apiKey,
+            sinceId = lastId,
+            limit = 50
+        )
+
+        if (res.httpCode == 200) {
+            if (res.notices.isNotEmpty()) {
+                val (_, newlyArrived) = NoticeManager.mergeFetchedNotices(appCtx, res.notices, res.latestId)
+                if (newlyArrived.isNotEmpty()) {
+                    val latest = newlyArrived.last()
+                    mainHandler.post {
+                        showNoticeNotification(appCtx, latest)
+                    }
+                }
+            }
+        } else if (res.error.isNotEmpty() && res.httpCode != 200) {
+            NoticeManager.setErrorStatus(res.error)
+        }
+    }
+
+    fun showNoticeNotification(context: Context, notice: NoticeItem) {
+        try {
+            ensureChannels(context)
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(EXTRA_OPEN_NOTICES, true)
+            }
+            val openPending = PendingIntent.getActivity(
+                context,
+                (notice.id and 0xFFFF).toInt(),
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val notification = NotificationCompat.Builder(context, NOTICES_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                .setContentTitle("📢 New Notice #${notice.id}")
+                .setContentText(notice.text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(notice.text))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setAutoCancel(true)
+                .setContentIntent(openPending)
+                .build()
+
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.notify(9000 + (notice.id and 0x7FF).toInt(), notification)
+        } catch (_: Exception) {}
     }
 
     fun startOtpPolling(context: Context, basePath: String, apiKey: String, targetNumber: String) {
@@ -109,7 +202,7 @@ object BackgroundPollingEngine {
                                 isFinished = true
                             )
                             mainHandler.post {
-                                copyToClipboard(appCtx, "OTP_CODE", step.otp, showToast = false)
+                                copyToClipboard(appCtx, "OTP_CODE", step.otp, showToast = true)
                                 showOtpNotification(appCtx, step.otp, step.message)
                             }
                             stopOtpPolling()
