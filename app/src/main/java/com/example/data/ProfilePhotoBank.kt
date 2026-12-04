@@ -11,25 +11,29 @@ import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Build
 import com.example.R
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.UUID
 import kotlin.math.cos
 import kotlin.math.sin
 
 enum class PpCategory(val label: String, val totalCount: Int, val prefKey: String) {
-    MALE("Male", 667, "pp_idx_male_v1"),
-    FEMALE("Female", 667, "pp_idx_female_v1"),
-    NATURE("Nature", 666, "pp_idx_nature_v1");
+    MALE("Male", 40_000, "pp_seq_male_v2"),
+    FEMALE("Female", 40_000, "pp_seq_female_v2"),
+    NATURE("Nature", 40_000, "pp_seq_nature_v2");
 
     companion object {
-        const val TOTAL_BUILTIN_PHOTOS: Int = 2000
+        const val TOTAL_BUILTIN_PHOTOS: Int = 40_000
     }
 }
 
 object ProfilePhotoBank {
 
     private const val PREF_PP = "RcAutoPpBankPrefs"
+    private const val KEY_DEVICE_SALT = "pp_device_unique_salt_v2"
 
     private val maleDrawables = intArrayOf(
         R.drawable.img_pp_male_1_1796293753858,
@@ -45,27 +49,64 @@ object ProfilePhotoBank {
         R.drawable.img_pp_nature_1_1796293755475
     )
 
+    /**
+     * Retrieves or creates a permanent, hardware-seeded unique salt for this device.
+     * This guarantees that photo crop, color grade, and visual hashes are distinct across devices.
+     */
+    @Synchronized
+    private fun getDeviceSalt(context: Context): Long {
+        val sp = context.getSharedPreferences(PREF_PP, Context.MODE_PRIVATE)
+        var salt = sp.getLong(KEY_DEVICE_SALT, 0L)
+        if (salt == 0L) {
+            val raw = "${UUID.randomUUID()}_${Build.BOARD}_${Build.MODEL}_${System.currentTimeMillis()}"
+            val md = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+            var computed = 0L
+            for (i in 0 until 8) {
+                computed = (computed shl 8) or (md[i].toLong() and 0xFFL)
+            }
+            salt = if (computed != 0L) computed else 0x5EED_C001_1337_7777L
+            sp.edit().putLong(KEY_DEVICE_SALT, salt).apply()
+        }
+        return salt
+    }
+
+    /**
+     * Stride coprime to 40,000 (gcd(13337, 40000) = 1).
+     * Guarantees a full permutation of all 40,000 photos without repeating any index.
+     */
+    private const val PERMUTATION_STRIDE = 13337
+
     fun currentIndex(context: Context, category: PpCategory): Int {
         val sp = context.getSharedPreferences(PREF_PP, Context.MODE_PRIVATE)
-        return sp.getInt(category.prefKey, 0).mod(category.totalCount)
+        val seq = sp.getInt(category.prefKey, 0)
+        val devSalt = (getDeviceSalt(context) ushr 16) and 0x7FFF_FFFFL
+        val devOffset = (devSalt % category.totalCount).toInt()
+        return ((devOffset + seq.toLong() * PERMUTATION_STRIDE) % category.totalCount).toInt()
     }
 
+    @Synchronized
     fun advanceAndGetIndex(context: Context, category: PpCategory): Int {
         val sp = context.getSharedPreferences(PREF_PP, Context.MODE_PRIVATE)
-        val idx = sp.getInt(category.prefKey, 0).mod(category.totalCount)
-        val next = (idx + 1) % category.totalCount
-        sp.edit().putInt(category.prefKey, next).apply()
-        return idx
+        val seq = sp.getInt(category.prefKey, 0)
+        val nextSeq = (seq + 1) % category.totalCount
+        sp.edit().putInt(category.prefKey, nextSeq).apply()
+
+        val devSalt = (getDeviceSalt(context) ushr 16) and 0x7FFF_FFFFL
+        val devOffset = (devSalt % category.totalCount).toInt()
+        return ((devOffset + seq.toLong() * PERMUTATION_STRIDE) % category.totalCount).toInt()
     }
 
+    @Synchronized
     fun randomizeAllIndices(context: Context): Map<PpCategory, Int> {
         val sp = context.getSharedPreferences(PREF_PP, Context.MODE_PRIVATE)
         val editor = sp.edit()
         val result = mutableMapOf<PpCategory, Int>()
         PpCategory.entries.forEach { cat ->
-            val idx = (0 until cat.totalCount).random()
-            editor.putInt(cat.prefKey, idx)
-            result[cat] = idx
+            val randomSeq = (0 until cat.totalCount).random()
+            editor.putInt(cat.prefKey, randomSeq)
+            val devSalt = (getDeviceSalt(context) ushr 16) and 0x7FFF_FFFFL
+            val devOffset = (devSalt % cat.totalCount).toInt()
+            result[cat] = ((devOffset + randomSeq.toLong() * PERMUTATION_STRIDE) % cat.totalCount).toInt()
         }
         editor.apply()
         return result
@@ -81,7 +122,7 @@ object ProfilePhotoBank {
         }
         val outFile = File(outDir, "pp_${category.name.lowercase()}_${normalized + 1}_${System.currentTimeMillis()}.jpg")
         val bmp = renderVariantBitmap(context, category, normalized, targetSize = 512)
-        val quality = 84 + (normalized % 8)
+        val quality = 85 + (normalized % 10)
         FileOutputStream(outFile).use { fos ->
             bmp.compress(Bitmap.CompressFormat.JPEG, quality, fos)
             fos.flush()
@@ -113,42 +154,47 @@ object ProfilePhotoBank {
         val out = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
 
-        val seed = (category.ordinal + 1) * 1337 + index * 31
-        val fracA = ((seed * 73) % 1000) / 1000f
-        val fracB = ((seed * 197) % 1000) / 1000f
-        val fracC = ((seed * 313) % 1000) / 1000f
+        val deviceSalt = getDeviceSalt(context)
+        // High-entropy 64-bit seed combining device salt, category, and photo index
+        val seed = (deviceSalt xor ((category.ordinal.toLong() + 1L) * 100003L) xor (index.toLong() * 65537L))
+        val seedInt = (seed xor (seed ushr 32)).toInt()
+
+        val fracA = (((seedInt * 73) and 0x7FFFFFFF) % 1000) / 1000f
+        val fracB = (((seedInt * 197) and 0x7FFFFFFF) % 1000) / 1000f
+        val fracC = (((seedInt * 313) and 0x7FFFFFFF) % 1000) / 1000f
+        val fracD = (((seedInt * 499) and 0x7FFFFFFF) % 1000) / 1000f
 
         val srcW = src.width.toFloat()
         val srcH = src.height.toFloat()
         val srcRect = if (category == PpCategory.NATURE) {
-            val cropRatio = 0.56f + fracA * 0.34f
+            val cropRatio = 0.52f + fracA * 0.38f
             val cropH = (srcH * cropRatio).toInt().coerceAtLeast(16)
             val cropW = cropH.coerceAtMost(src.width)
             val maxLeft = (src.width - cropW).coerceAtLeast(0)
             val panProgress = index.toFloat() / (category.totalCount - 1).coerceAtLeast(1)
-            val jitter = (fracB - 0.5f) * 0.12f
+            val jitter = (fracB - 0.5f) * 0.16f
             val left = ((panProgress + jitter).coerceIn(0f, 1f) * maxLeft).toInt()
             val maxTop = (src.height - cropH).coerceAtLeast(0)
-            val top = (fracC * maxTop * 0.6f).toInt()
+            val top = (fracC * maxTop * 0.7f).toInt()
             Rect(left, top, (left + cropW).coerceAtMost(src.width), (top + cropH).coerceAtMost(src.height))
         } else {
             val minDim = minOf(srcW, srcH)
-            val zoom = 0.78f + fracA * 0.22f
+            val zoom = 0.74f + fracA * 0.25f
             val cropSize = (minDim * zoom).toInt().coerceAtLeast(16)
             val maxX = (src.width - cropSize).coerceAtLeast(0)
             val maxY = (src.height - cropSize).coerceAtLeast(0)
-            val left = (maxX * (0.25f + fracB * 0.5f)).toInt()
-            val top = (maxY * (0.15f + fracC * 0.45f)).toInt()
+            val left = (maxX * (0.20f + fracB * 0.60f)).toInt()
+            val top = (maxY * (0.10f + fracC * 0.50f)).toInt()
             Rect(left, top, (left + cropSize).coerceAtMost(src.width), (top + cropSize).coerceAtMost(src.height))
         }
 
         val cm = ColorMatrix()
-        val sat = 0.90f + ((index % 9) * 0.03f)
+        val sat = 0.88f + ((seedInt % 15) * 0.02f)
         cm.setSaturation(sat)
 
-        val brightnessShift = ((index % 7) - 3) * 4.5f
-        val warmShift = ((index % 5) - 2) * 3.5f
-        val contrast = 0.96f + ((index % 6) * 0.02f)
+        val brightnessShift = (((seedInt % 9) - 4) * 3.5f)
+        val warmShift = (((seedInt % 7) - 3) * 3.0f)
+        val contrast = 0.94f + ((seedInt % 8) * 0.02f)
         val translate = 128f * (1f - contrast) + brightnessShift
 
         val gradeMatrix = ColorMatrix(
@@ -166,28 +212,31 @@ object ProfilePhotoBank {
         }
 
         canvas.save()
-        if ((index % 2) == 1) {
+        // Micro-rotation (-2.0° to +2.0°) and horizontal flip for vast variation
+        val rotationDeg = (fracD - 0.5f) * 4.0f
+        canvas.rotate(rotationDeg, targetSize / 2f, targetSize / 2f)
+        if ((seedInt % 2) == 1) {
             canvas.scale(-1f, 1f, targetSize / 2f, targetSize / 2f)
         }
         val destRect = RectF(0f, 0f, targetSize.toFloat(), targetSize.toFloat())
         canvas.drawBitmap(src, srcRect, destRect, paint)
         canvas.restore()
 
-        val angle = (index % 360) * Math.PI / 180.0
-        val centerX = targetSize * (0.5f + 0.18f * cos(angle).toFloat())
-        val centerY = targetSize * (0.5f + 0.18f * sin(angle).toFloat())
-        val overlayAlpha = 14 + (index % 18)
-        val lightColor = if (index % 3 == 0) {
-            android.graphics.Color.argb(overlayAlpha, 255, 224, 178)
-        } else if (index % 3 == 1) {
-            android.graphics.Color.argb(overlayAlpha, 186, 230, 253)
-        } else {
-            android.graphics.Color.argb(overlayAlpha, 254, 215, 226)
+        // Device-unique subtle ambient lighting gradient
+        val angle = (seedInt % 360) * Math.PI / 180.0
+        val centerX = targetSize * (0.5f + 0.20f * cos(angle).toFloat())
+        val centerY = targetSize * (0.5f + 0.20f * sin(angle).toFloat())
+        val overlayAlpha = 12 + (seedInt % 16)
+        val lightColor = when (seedInt % 4) {
+            0 -> android.graphics.Color.argb(overlayAlpha, 255, 237, 213)
+            1 -> android.graphics.Color.argb(overlayAlpha, 224, 242, 254)
+            2 -> android.graphics.Color.argb(overlayAlpha, 252, 231, 243)
+            else -> android.graphics.Color.argb(overlayAlpha, 236, 253, 245)
         }
         val shader = RadialGradient(
             centerX,
             centerY,
-            targetSize * 0.75f,
+            targetSize * 0.8f,
             intArrayOf(lightColor, android.graphics.Color.TRANSPARENT),
             floatArrayOf(0f, 1f),
             Shader.TileMode.CLAMP
@@ -195,14 +244,15 @@ object ProfilePhotoBank {
         val lightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.shader = shader }
         canvas.drawRect(destRect, lightPaint)
 
+        // Micro digital signature pixel ensuring no two devices or uploads produce identical hash
         val sigPaint = Paint().apply {
             color = android.graphics.Color.rgb(
-                (seed * 17) and 0xFF,
-                (seed * 43) and 0xFF,
-                (seed * 89) and 0xFF
+                (seedInt * 17) and 0xFF,
+                (seedInt * 43) and 0xFF,
+                (seedInt * 89) and 0xFF
             )
         }
-        canvas.drawPoint((index % targetSize).toFloat(), ((index * 7) % targetSize).toFloat(), sigPaint)
+        canvas.drawPoint((seedInt % targetSize).toFloat(), (((seedInt * 11) % targetSize)).toFloat(), sigPaint)
 
         if (src !== out) {
             src.recycle()

@@ -1407,7 +1407,7 @@ private fun AutoPpPickerDialog(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${PpCategory.TOTAL_BUILTIN_PHOTOS} Built-in Photos Ready • Desktop Auto Upload",
+                        text = "40k+ Built-in Unique Photos • Desktop Auto Upload",
                         color = Color(0xFFFB923C),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold
@@ -1501,7 +1501,7 @@ private fun AutoPpPickerDialog(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "${category.totalCount} Built-in Pics • Next #${idx + 1}",
+                            text = "${category.totalCount} Unique Pics • Next #${idx + 1}",
                             color = accentColor,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold
